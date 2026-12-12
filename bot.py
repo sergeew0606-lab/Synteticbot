@@ -120,6 +120,10 @@ class ActivateKey(StatesGroup):
     key = State()
 
 
+class LoaderUpload(StatesGroup):
+    beta = State()
+
+
 def guest_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
@@ -657,10 +661,15 @@ def download_caption() -> str:
 async def download_client(message: Message) -> None:
     if await is_blocked(message):
         return
-    if not await get_db().get_user(message.from_user.id):
+    user = await get_db().get_user(message.from_user.id)
+    if not user:
         await message.answer(GUEST_TEXT, reply_markup=guest_keyboard())
         return
-    loader = await get_db().get_loader()
+    is_beta = False
+    sub = user.get("subscription")
+    if isinstance(sub, dict) and str(sub.get("kind", "")).startswith("beta"):
+        is_beta = True
+    loader = await get_db().get_loader(beta=is_beta)
     if loader and loader.get("file_id"):
         await message.answer_document(loader["file_id"], caption=download_caption())
         return
@@ -672,7 +681,7 @@ async def download_client(message: Message) -> None:
 
 
 @router.message(F.document)
-async def upload_loader(message: Message) -> None:
+async def upload_loader(message: Message, state: FSMContext) -> None:
     if not is_admin(message.from_user.id):
         return
     doc = message.document
@@ -680,6 +689,7 @@ async def upload_loader(message: Message) -> None:
     if not (name.endswith(".exe") or name.endswith(".jar")):
         await message.answer("Пришли .exe или .jar файл лоудера документом.")
         return
+    is_beta = await state.get_state() == LoaderUpload.beta.state
     await get_db().set_loader(
         {
             "file_id": doc.file_id,
@@ -689,18 +699,20 @@ async def upload_loader(message: Message) -> None:
             "mime_type": doc.mime_type,
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "updated_by": message.from_user.id,
-        }
+        },
+        beta=is_beta,
     )
+    await state.clear()
     await message.answer(
-        f"✅ Лоудер обновлён: {doc.file_name}.\n"
-        "Отправляю всем пользователям..."
+        f"✅ {'Beta ' if is_beta else ''}лоудер обновлён: {doc.file_name}.\n"
+        + ("Отправляю только бетам..." if is_beta else "Отправляю всем пользователям...")
     )
-    await broadcast_loader(message.bot, beta_only=False)
+    await broadcast_loader(message.bot, beta_only=is_beta)
     await message.answer("📢 Рассылка завершена.")
 
 
 async def broadcast_loader(bot: Bot, beta_only: bool = False) -> None:
-    loader = await get_db().get_loader()
+    loader = await get_db().get_loader(beta=beta_only)
     if not loader or not loader.get("file_id"):
         return
     users = await get_db().list_users()
@@ -734,12 +746,11 @@ async def admin_broadcast_all(message: Message) -> None:
 
 
 @router.message(F.text == "🥽 Beta лоудер")
-async def admin_broadcast_beta(message: Message) -> None:
+async def admin_broadcast_beta(message: Message, state: FSMContext) -> None:
     if not is_admin(message.from_user.id):
         return
-    await message.answer("🥽 Отправляю лоудер только бетам...")
-    await broadcast_loader(message.bot, beta_only=True)
-    await message.answer("✅ Готово.")
+    await state.set_state(LoaderUpload.beta)
+    await message.answer("🥽 Пришли .exe или .jar файл — отправлю его только бетам.")
 
 
 @router.message(F.text == "👤 Профиль")
