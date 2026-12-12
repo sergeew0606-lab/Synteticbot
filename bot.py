@@ -449,10 +449,7 @@ async def start_login(message: Message, state: FSMContext) -> None:
     if await is_blocked(message, state):
         return
     user = await get_db().get_user(message.from_user.id)
-    if not user:
-        await message.answer(GUEST_TEXT, reply_markup=guest_keyboard())
-        return
-    if user.get("logged_in"):
+    if user and user.get("logged_in"):
         await message.answer(MENU_TEXT, reply_markup=menu_keyboard(is_admin(message.from_user.id)))
         return
     await state.set_state(Login.nickname)
@@ -1149,6 +1146,8 @@ async def cb_hwid_reset(call: CallbackQuery) -> None:
 
 @router.message(F.text)
 async def unknown_text(message: Message, state: FSMContext) -> None:
+    if await state.get_state() is not None:
+        return
     user = await get_db().get_user(message.from_user.id)
     if user and not user.get("logged_in"):
         nickname = (message.text or "").strip()
