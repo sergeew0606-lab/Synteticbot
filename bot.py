@@ -45,11 +45,11 @@ def is_admin(user_id: int) -> bool:
 
 GUEST_TEXT = (
     "Здравствуй пользователь нашего клиента\n"
-    "сначала пройдите регистрацию чтоб пройти дальше"
+    "Выбери: зарегистрироваться или войти в аккаунт"
 )
 MEMBER_TEXT = (
     "Здравствуй пользователь нашего клиента\n"
-    "сначала зайдите в аккаунт чтоб пройти дальше"
+    "Выбери: зарегистрироваться или войти в аккаунт"
 )
 MENU_TEXT = (
     "Здраствуй добро пожаловать в Syntetic Client | Legit 26.2 fabric\n"
@@ -122,16 +122,15 @@ class ActivateKey(StatesGroup):
 
 def guest_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text="📝 Регистрация")]],
+        keyboard=[
+            [KeyboardButton(text="📝 Регистрация"), KeyboardButton(text="🔑 Вход в аккаунт")],
+        ],
         resize_keyboard=True,
     )
 
 
 def login_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text="🔑 Вход в аккаунт")]],
-        resize_keyboard=True,
-    )
+    return guest_keyboard()
 
 
 def menu_keyboard(admin: bool = False) -> ReplyKeyboardMarkup:
