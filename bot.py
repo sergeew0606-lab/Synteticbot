@@ -152,7 +152,8 @@ def admin_keyboard() -> ReplyKeyboardMarkup:
             [KeyboardButton(text="🔑 Создать ключ"), KeyboardButton(text="🚫 Заблокировать")],
             [KeyboardButton(text="✅ Разблокировать"), KeyboardButton(text="📋 Пароли")],
             [KeyboardButton(text="👥 Пользователи"), KeyboardButton(text="🎁 Выдать подписку")],
-            [KeyboardButton(text="🔄 Сбросить HWID"), KeyboardButton(text="🔙 Назад")],
+            [KeyboardButton(text="🔄 Сбросить HWID"), KeyboardButton(text="📢 Отправить всем")],
+            [KeyboardButton(text="🥽 Beta лоудер"), KeyboardButton(text="🔙 Назад")],
         ],
         resize_keyboard=True,
     )
@@ -649,6 +650,10 @@ def find_client_file() -> str | None:
     return None
 
 
+def download_caption() -> str:
+    return "Клиент на 26.2 фабрик"
+
+
 @router.message(F.text == "📥 Скачать клиент")
 async def download_client(message: Message) -> None:
     if await is_blocked(message):
@@ -658,30 +663,13 @@ async def download_client(message: Message) -> None:
         return
     loader = await get_db().get_loader()
     if loader and loader.get("file_id"):
-        info = f"\n{loader.get('file_name', 'SynteticLoader.exe')} • {loader.get('file_size', 0)} байт"
-        if loader.get("updated_at"):
-            try:
-                info += " • " + datetime.fromisoformat(loader["updated_at"]).strftime("%d.%m.%Y %H:%M")
-            except Exception:
-                pass
-        await message.answer_document(
-            loader["file_id"],
-            caption="Клиент на 1.21.4 фабрик инжект" + info,
-        )
+        await message.answer_document(loader["file_id"], caption=download_caption())
         return
     path = find_client_file()
     if not path:
         await message.answer("Файл клиента ещё не добавлен.")
         return
-    size = os.path.getsize(path)
-    mtime = datetime.fromtimestamp(os.path.getmtime(path)).strftime("%d.%m.%Y %H:%M")
-    await message.answer_document(
-        FSInputFile(path),
-        caption=(
-            "Клиент на 1.21.4 фабрик инжект\n"
-            f"SynteticLoader.exe • {size} байт • сборка {mtime}"
-        ),
-    )
+    await message.answer_document(FSInputFile(path), caption=download_caption())
 
 
 @router.message(F.document)
@@ -705,9 +693,54 @@ async def upload_loader(message: Message) -> None:
         }
     )
     await message.answer(
-        f"✅ Лоудер обновлён: {doc.file_name} • {doc.file_size} байт.\n"
-        "Теперь кнопка «📥 Скачать клиент» отдаёт его."
+        f"✅ Лоудер обновлён: {doc.file_name}.\n"
+        "Отправляю всем пользователям..."
     )
+    await broadcast_loader(message.bot, beta_only=False)
+    await message.answer("📢 Рассылка завершена.")
+
+
+async def broadcast_loader(bot: Bot, beta_only: bool = False) -> None:
+    loader = await get_db().get_loader()
+    if not loader or not loader.get("file_id"):
+        return
+    users = await get_db().list_users()
+    sent = 0
+    for uid_str, u in users.items():
+        try:
+            uid = int(uid_str)
+        except Exception:
+            continue
+        if not isinstance(u, dict) or u.get("blocked"):
+            continue
+        if beta_only:
+            sub = u.get("subscription") or {}
+            if not isinstance(sub, dict) or not str(sub.get("kind", "")).startswith("beta"):
+                continue
+        try:
+            await bot.send_document(uid, loader["file_id"], caption=download_caption())
+            sent += 1
+        except Exception as exc:
+            print(f"broadcast to {uid}: {exc}")
+    print(f"broadcast done: {sent} users, beta_only={beta_only}")
+
+
+@router.message(F.text == "📢 Отправить всем")
+async def admin_broadcast_all(message: Message) -> None:
+    if not is_admin(message.from_user.id):
+        return
+    await message.answer("📢 Отправляю лоудер всем...")
+    await broadcast_loader(message.bot, beta_only=False)
+    await message.answer("✅ Готово.")
+
+
+@router.message(F.text == "🥽 Beta лоудер")
+async def admin_broadcast_beta(message: Message) -> None:
+    if not is_admin(message.from_user.id):
+        return
+    await message.answer("🥽 Отправляю лоудер только бетам...")
+    await broadcast_loader(message.bot, beta_only=True)
+    await message.answer("✅ Готово.")
 
 
 @router.message(F.text == "👤 Профиль")
@@ -852,7 +885,7 @@ async def create_key_duration(call: CallbackQuery, state: FSMContext) -> None:
         "🔑 Ключ создан\n\n"
         f"Срок: {duration['label']}\n"
         f"{term}\n"
-        "Клиент на 1.21.4 фабрик инжект\n"
+        "Клиент на 26.2 фабрик\n"
         "Ключ начинает работать, когда его активируют."
     )
     await call.answer("Готово")
@@ -1072,7 +1105,7 @@ async def cb_grant_duration(call: CallbackQuery) -> None:
             f"✅ Выдано: {nick}\n"
             f"Срок: {duration['label']}\n"
             f"До: {until.strftime('%d.%m.%Y')}\n"
-            "Клиент на 1.21.4 фабрик инжект"
+            "Клиент на 26.2 фабрик"
         )
     except Exception:
         pass
