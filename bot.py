@@ -545,8 +545,17 @@ async def buy_callback(call: CallbackQuery, state: FSMContext) -> None:
     if not user or not user.get("logged_in"):
         await call.answer("Сначала войди в аккаунт", show_alert=True)
         return
+    raw = call.data.split(":")[1]
+    if raw == "back":
+        await state.clear()
+        try:
+            await call.message.edit_text("Выбери тариф:", reply_markup=buy_keyboard())
+        except Exception:
+            await call.message.answer("Выбери тариф:", reply_markup=buy_keyboard())
+        await call.answer()
+        return
     try:
-        index = int(call.data.split(":")[1])
+        index = int(raw)
         duration = DURATIONS[index]
     except Exception:
         await call.answer("Нет такого тарифа", show_alert=True)
@@ -558,14 +567,22 @@ async def buy_callback(call: CallbackQuery, state: FSMContext) -> None:
         return
     await state.update_data(selected_tariff=index)
     await state.set_state(PaymentProof.card_last4)
+    pay_url = f"https://yoomoney.ru/to/{config.YOOMONEY_CARD}?sum={duration['price']}"
+    pay_kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"💳 Перевести {duration['price']} ₽", url=pay_url)],
+            [InlineKeyboardButton(text="↩️ Другой тариф", callback_data="buy:back")],
+        ]
+    )
     await call.message.answer(
         f"Тариф: {duration['label']} — {duration['price']} ₽\n\n"
-        f"Переведи {duration['price']} ₽ на карту ЮMoney:\n"
-        f"<code>{config.YOOMONEY_CARD}</code>\n\n"
+        "Нажми кнопку ниже — ЮMoney откроет форму перевода с уже указанной суммой.\n"
+        f"Или переведи вручную на карту: <code>{config.YOOMONEY_CARD}</code>\n\n"
         "1. Пришли скриншот оплаты (фото/документ).\n"
         "2. Отдельным сообщением напиши последние 4 цифры карты, с которой платил "
         f"(например <code>{config.CARD_LAST4}</code>).\n\n"
         "После проверки админом подписка будет выдана автоматически.",
+        reply_markup=pay_kb,
     )
     await call.answer()
 
