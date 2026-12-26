@@ -1143,7 +1143,8 @@ async def show_user_payments(message: Message, nickname: str, state: FSMContext 
         await state.clear()
 
 
-@router.message(F.text == "💳 Проверить оплату")
+@router.message(Command("checkpay"))
+@router.message(F.text.in_({"💳 Проверить оплату", "Проверить оплату"}))
 async def admin_check_payment_start(message: Message, state: FSMContext) -> None:
     if not is_admin(message.from_user.id):
         return
