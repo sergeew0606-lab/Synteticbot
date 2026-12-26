@@ -1,7 +1,7 @@
 import asyncio
 import os
-import random
 import re
+import uuid
 from datetime import date, datetime, timedelta, timezone
 
 from aiogram import Bot, Dispatcher, F, Router
@@ -17,9 +17,7 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
-    LabeledPrice,
     Message,
-    PreCheckoutQuery,
     ReplyKeyboardMarkup,
 )
 
@@ -57,34 +55,60 @@ MENU_TEXT = (
 )
 
 NICKNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,32}$")
-KEY_RE = re.compile(r"^[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$")
-KEY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 FOREVER_DATE = date(2044, 12, 31)
 SESSION_DAYS = 2
 
 DURATIONS: list[dict] = [
-    {"label": "1 день", "kind": "paid", "days": 1},
-    {"label": "7 дней", "kind": "paid", "days": 7},
-    {"label": "14 дней", "kind": "paid", "days": 14},
-    {"label": "1 месяц", "kind": "paid", "days": 30},
-    {"label": "6 месяцев", "kind": "paid", "days": 180},
-    {"label": "1 год", "kind": "paid", "days": 365},
-    {"label": "навсегда", "kind": "forever", "days": None},
-    {"label": "бета среднего уровня (навсегда)", "kind": "beta_mid", "days": None},
-    {"label": "бета высшего уровня (навсегда)", "kind": "beta_high", "days": None},
+    {"label": "1 месяц", "kind": "paid", "days": 30, "price": 59},
+    {"label": "1 год", "kind": "paid", "days": 365, "price": 79},
+    {"label": "навсегда", "kind": "forever", "days": None, "price": 129},
+    {"label": "бета (доп. к подписке)", "kind": "beta", "days": None, "price": 249},
 ]
 
-# цены в Telegram Stars, соответствуют DURATIONS[0..7] (бета высшего уровня не продаётся)
-STARS: list[int] = [5, 17, 30, 50, 89, 129, 179, 259]
+LAST4_RE = re.compile(r"^\d{4}$")
 
-# сроки для ручной выдачи подписки админом
-GRANT_DURATIONS: list[dict] = [
-    {"label": "1 месяц", "kind": "paid", "days": 30},
-    {"label": "1 год", "kind": "paid", "days": 365},
-    {"label": "навсегда", "kind": "forever", "days": None},
-    {"label": "бета среднего уровня", "kind": "beta_mid", "days": None},
-    {"label": "бета высшего уровня", "kind": "beta_high", "days": None},
-]
+
+def has_active_paid_subscription(user: dict | None) -> bool:
+    sub = (user or {}).get("subscription")
+    if not isinstance(sub, dict):
+        return False
+    kind = sub.get("kind")
+    if kind not in ("paid", "forever"):
+        return False
+    if kind == "forever":
+        return True
+    try:
+        return date.fromisoformat(sub.get("until")) >= date.today()
+    except Exception:
+        return False
+
+
+def is_beta_subscription(user: dict | None) -> bool:
+    sub = (user or {}).get("subscription")
+    if not isinstance(sub, dict):
+        return False
+    return sub.get("kind") == "beta"
+
+
+def has_client_access(user: dict | None) -> bool:
+    return has_active_paid_subscription(user) or is_beta_subscription(user)
+
+
+def grant_subscription(user: dict, duration: dict) -> dict:
+    """Выдать/продлить подписку на срок из тарифа (бета — доп. опция поверх платной)."""
+    current = user.get("subscription")
+    current_until = current.get("until") if isinstance(current, dict) else None
+    if duration["kind"] == "beta":
+        until = FOREVER_DATE
+    elif duration["days"] is None:
+        until = FOREVER_DATE
+    else:
+        until = compute_until(int(duration["days"]), current_until)
+    return {
+        "kind": duration["kind"],
+        "label": duration["label"],
+        "until": until.isoformat(),
+    }
 
 
 def compute_until(days: int | None, current_until: str | None = None) -> date:
@@ -112,12 +136,12 @@ class Login(StatesGroup):
     password = State()
 
 
-class CreateKey(StatesGroup):
-    duration = State()
+class PaymentProof(StatesGroup):
+    card_last4 = State()
 
 
-class ActivateKey(StatesGroup):
-    key = State()
+class AdminCheckPayment(StatesGroup):
+    nickname = State()
 
 
 class LoaderUpload(StatesGroup):
@@ -139,8 +163,8 @@ def login_keyboard() -> ReplyKeyboardMarkup:
 
 def menu_keyboard(admin: bool = False) -> ReplyKeyboardMarkup:
     rows = [
-        [KeyboardButton(text="🛒 Купить подписку"), KeyboardButton(text="🎟 Активировать ключ")],
-        [KeyboardButton(text="📥 Скачать клиент"), KeyboardButton(text="👤 Профиль")],
+        [KeyboardButton(text="🛒 Купить подписку"), KeyboardButton(text="📥 Скачать клиент")],
+        [KeyboardButton(text="👤 Профиль")],
     ]
     if admin:
         rows.append([KeyboardButton(text="🛠 Админ-панель"), KeyboardButton(text="🚪 Выйти")])
@@ -152,7 +176,7 @@ def menu_keyboard(admin: bool = False) -> ReplyKeyboardMarkup:
 def admin_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="🔑 Создать ключ"), KeyboardButton(text="🚫 Заблокировать")],
+            [KeyboardButton(text="💳 Проверить оплату"), KeyboardButton(text="🚫 Заблокировать")],
             [KeyboardButton(text="✅ Разблокировать"), KeyboardButton(text="📋 Пароли")],
             [KeyboardButton(text="👥 Пользователи"), KeyboardButton(text="🎁 Выдать подписку")],
             [KeyboardButton(text="🔄 Сбросить HWID"), KeyboardButton(text="📢 Отправить всем")],
@@ -160,21 +184,6 @@ def admin_keyboard() -> ReplyKeyboardMarkup:
         ],
         resize_keyboard=True,
     )
-
-
-def durations_keyboard() -> InlineKeyboardMarkup:
-    rows = [
-        [InlineKeyboardButton(text=DURATIONS[0]["label"], callback_data="dur:0"),
-         InlineKeyboardButton(text=DURATIONS[1]["label"], callback_data="dur:1")],
-        [InlineKeyboardButton(text=DURATIONS[2]["label"], callback_data="dur:2"),
-         InlineKeyboardButton(text=DURATIONS[3]["label"], callback_data="dur:3")],
-        [InlineKeyboardButton(text=DURATIONS[4]["label"], callback_data="dur:4"),
-         InlineKeyboardButton(text=DURATIONS[5]["label"], callback_data="dur:5")],
-        [InlineKeyboardButton(text=DURATIONS[6]["label"], callback_data="dur:6")],
-        [InlineKeyboardButton(text=DURATIONS[7]["label"], callback_data="dur:7")],
-        [InlineKeyboardButton(text=DURATIONS[8]["label"], callback_data="dur:8")],
-    ]
-    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def users_keyboard(users: dict, show_blocked: bool) -> InlineKeyboardMarkup:
@@ -206,15 +215,13 @@ def subscription_text(user: dict) -> str:
         until = date.fromisoformat(sub.get("until"))
     except Exception:
         pass
-    if kind == "beta_mid":
-        return "подписка: бета среднего уровня (навсегда)"
-    if kind == "beta_high":
-        return "подписка: бета высшего уровня (навсегда)"
+    if kind == "beta":
+        return "подписка: бета (доп. к подписке, навсегда)"
     if kind == "forever":
         return "подписка: навсегда"
-    if until is None or until < date.today():
-        return "подписка: нет"
-    return f"подписка до: {until.strftime('%d.%m.%Y')}"
+    if kind == "paid" and until is not None and until >= date.today():
+        return f"подписка до: {until.strftime('%d.%m.%Y')}"
+    return "подписка: нет"
 
 
 def profile_text(user: dict) -> str:
@@ -235,15 +242,8 @@ def profile_text(user: dict) -> str:
         f"дата регистрации: {reg_disp}",
     ]
     lines.append(f"HWID: {hwid}" if hwid else "HWID: нет")
-    subscription = user.get("subscription")
-    role = None
-    if isinstance(subscription, dict):
-        role = {
-            "beta_mid": "бета среднего уровня",
-            "beta_high": "бета высшего уровня",
-        }.get(subscription.get("kind"))
-    if role:
-        lines.append(f"роль: {role}")
+    if is_beta_subscription(user):
+        lines.append("роль: бета")
     lines.append("")
     lines.append(subscription_text(user))
     return "\n".join(lines)
@@ -289,14 +289,6 @@ async def should_stop(message: Message, state: FSMContext | None = None) -> bool
 
 async def is_blocked(message: Message, state: FSMContext | None = None) -> bool:
     return await should_stop(message, state)
-
-
-def generate_key(existing: set[str]) -> str:
-    while True:
-        chars = random.sample(KEY_ALPHABET, 16)
-        key = "-".join("".join(chars[i : i + 4]) for i in range(0, 16, 4))
-        if key not in existing:
-            return key
 
 
 async def next_uid() -> int:
@@ -517,27 +509,16 @@ async def login_password(message: Message, state: FSMContext) -> None:
 # ------------------------- меню -------------------------
 
 def buy_keyboard() -> InlineKeyboardMarkup:
-    pairs = [(0, 1), (2, 3), (4, 5)]
-    rows = [
-        [
-            InlineKeyboardButton(
-                text=f"{DURATIONS[i]['label']} — {STARS[i]} ⭐", callback_data=f"buy:{i}"
-            ),
-            InlineKeyboardButton(
-                text=f"{DURATIONS[j]['label']} — {STARS[j]} ⭐", callback_data=f"buy:{j}"
-            ),
-        ]
-        for i, j in pairs
-    ]
-    for i in (6, 7):
-        rows.append(
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text=f"{DURATIONS[i]['label']} — {STARS[i]} ⭐", callback_data=f"buy:{i}"
+                    text=f"{d['label']} — {d['price']} ₽", callback_data=f"buy:{i}"
                 )
             ]
-        )
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+            for i, d in enumerate(DURATIONS)
+        ]
+    )
 
 
 @router.message(F.text == "🛒 Купить подписку")
@@ -552,14 +533,11 @@ async def buy_subscription(message: Message) -> None:
     if not user.get("logged_in"):
         await message.answer(MEMBER_TEXT, reply_markup=login_keyboard())
         return
-    await message.answer(
-        "Оплата — Telegram Stars ⭐\nПосле оплаты бот сразу выдаст ключ.",
-        reply_markup=buy_keyboard(),
-    )
+    await message.answer("Выбери тариф:", reply_markup=buy_keyboard())
 
 
 @router.callback_query(F.data.startswith("buy:"))
-async def buy_callback(call: CallbackQuery) -> None:
+async def buy_callback(call: CallbackQuery, state: FSMContext) -> None:
     user = await get_db().get_user(call.from_user.id)
     if user and user.get("blocked"):
         await call.answer("Вы заблокированы", show_alert=True)
@@ -567,72 +545,139 @@ async def buy_callback(call: CallbackQuery) -> None:
     if not user or not user.get("logged_in"):
         await call.answer("Сначала войди в аккаунт", show_alert=True)
         return
-    index = int(call.data.split(":")[1])
-    if index < 0 or index >= len(STARS):
-        await call.answer("Нет такого товара", show_alert=True)
+    try:
+        index = int(call.data.split(":")[1])
+        duration = DURATIONS[index]
+    except Exception:
+        await call.answer("Нет такого тарифа", show_alert=True)
         return
-    duration = DURATIONS[index]
-    await call.message.answer_invoice(
-        title=f"Подписка: {duration['label']}",
-        description=f"Syntetic Client | Legit 26.2 fabric — {duration['label']}",
-        payload=f"buy:{index}",
-        currency="XTR",
-        prices=[LabeledPrice(label=duration["label"], amount=STARS[index])],
+    if duration["kind"] == "beta" and not has_active_paid_subscription(user):
+        await call.answer(
+            "Бета доступна только при наличии активной платной подписки", show_alert=True
+        )
+        return
+    await state.update_data(selected_tariff=index)
+    await state.set_state(PaymentProof.card_last4)
+    await call.message.answer(
+        f"Тариф: {duration['label']} — {duration['price']} ₽\n\n"
+        f"Переведи {duration['price']} ₽ на карту ЮMoney:\n"
+        f"<code>{config.YOOMONEY_CARD}</code>\n\n"
+        "1. Пришли скриншот оплаты (фото/документ).\n"
+        "2. Отдельным сообщением напиши последние 4 цифры карты, с которой платил "
+        f"(например <code>{config.CARD_LAST4}</code>).\n\n"
+        "После проверки админом подписка будет выдана автоматически.",
     )
     await call.answer()
 
 
-@router.pre_checkout_query()
-async def on_pre_checkout(query: PreCheckoutQuery) -> None:
-    try:
-        index = int(str(query.payload).split(":")[1])
-        valid = 0 <= index < len(STARS)
-    except Exception:
-        valid = False
-    if valid:
-        await query.answer(ok=True)
-    else:
-        await query.answer(ok=False, error_message="Ошибка в заказе. Попробуй ещё раз.")
-
-
-@router.message(F.successful_payment)
-async def on_paid(message: Message) -> None:
-    payment = message.successful_payment
-    try:
-        index = int(str(payment.payload).split(":")[1])
-        duration = DURATIONS[index]
-        stars = STARS[index]
-    except Exception:
-        await message.answer("Ошибка оплаты. Напиши админу.")
-        return
-
-    existing = set((await get_db().list_keys()).keys())
-    key = generate_key(existing)
-    if duration["days"] is None:
-        until = FOREVER_DATE
-    else:
-        until = date.today() + timedelta(days=duration["days"])
-    await get_db().save_key(
-        key,
+async def finish_payment(message: Message, state: FSMContext, proof_file_id: str) -> None:
+    data = await state.get_data()
+    if "selected_tariff" not in data or "card_last4" not in data:
+        return False
+    index = int(data["selected_tariff"])
+    duration = DURATIONS[index]
+    user_rec = await get_db().get_user(message.from_user.id)
+    if duration["kind"] == "beta" and not has_active_paid_subscription(user_rec):
+        await state.clear()
+        await message.answer(
+            "Бета доступна только при наличии активной платной подписки.",
+            reply_markup=menu_keyboard(is_admin(message.from_user.id)),
+        )
+        return True
+    payment_id = f"{message.from_user.id}_{int(datetime.now(timezone.utc).timestamp())}_{uuid.uuid4().hex[:6]}"
+    await get_db().save_payment(
+        payment_id,
         {
-            "key": key,
+            "user_id": message.from_user.id,
+            "nickname": (user_rec or {}).get("nickname") or "—",
+            "tariff_index": index,
+            "tariff": duration["label"],
             "kind": duration["kind"],
-            "label": duration["label"],
             "days": duration["days"],
-            "until": until.isoformat(),
-            "created_at": datetime.now().isoformat(),
-            "used_by": None,
-            "buyer": message.from_user.id,
-            "stars": stars,
-            "charge_id": payment.telegram_payment_charge_id,
+            "price": duration["price"],
+            "card_last4": data["card_last4"],
+            "proof_file_id": proof_file_id,
+            "status": "pending",
+            "created_at": datetime.now(timezone.utc).isoformat(),
         },
     )
+    await state.clear()
     await message.answer(
-        f"Оплачено: {stars} ⭐ ✅\n"
-        f"Подписка: {duration['label']}\n\n"
-        "Активируй его кнопкой «🎟 Активировать ключ» — отсчёт начнётся с момента активации."
+        "Заявка на проверку отправлена ✅\n"
+        f"Тариф: {duration['label']} — {duration['price']} ₽\n"
+        f"Последние 4 цифры: {data['card_last4']}\n\n"
+        "Админ проверит оплату и выдаст подписку.",
+        reply_markup=menu_keyboard(is_admin(message.from_user.id)),
     )
-    await message.answer(f"<code>{key}</code>")
+    return True
+
+
+@router.message(PaymentProof.card_last4, F.photo)
+async def payment_photo(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    file_id = message.photo[-1].file_id
+    caption = (message.caption or "").strip()
+    if LAST4_RE.fullmatch(caption):
+        await state.update_data(proof_file_id=file_id, card_last4=caption)
+        await finish_payment(message, state, file_id)
+        return
+    if "card_last4" in data:
+        await finish_payment(message, state, file_id)
+        return
+    await state.update_data(proof_file_id=file_id)
+    await message.answer(
+        "Скриншот получил ✅ Теперь напиши отдельным сообщением последние 4 цифры карты, "
+        "с которой был перевод (ровно 4 цифры)."
+    )
+
+
+@router.message(PaymentProof.card_last4, F.document)
+async def payment_document(message: Message, state: FSMContext) -> None:
+    doc = message.document
+    if not (doc.mime_type or "").startswith("image/") and not (
+        (doc.file_name or "").lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
+    ):
+        await message.answer("Пришли скриншот оплаты — изображение (PNG/JPG).")
+        return
+    data = await state.get_data()
+    caption = (message.caption or "").strip()
+    if LAST4_RE.fullmatch(caption):
+        await state.update_data(proof_file_id=doc.file_id, card_last4=caption)
+        await finish_payment(message, state, doc.file_id)
+        return
+    if "card_last4" in data:
+        await finish_payment(message, state, doc.file_id)
+        return
+    await state.update_data(proof_file_id=doc.file_id)
+    await message.answer(
+        "Скриншот получил ✅ Теперь напиши отдельным сообщением последние 4 цифры карты, "
+        "с которой был перевод (ровно 4 цифры)."
+    )
+
+
+@router.message(PaymentProof.card_last4, F.text)
+async def payment_last4(message: Message, state: FSMContext) -> None:
+    text = (message.text or "").strip()
+    if text.lower() == "отмена":
+        await state.clear()
+        await message.answer("Отменено.", reply_markup=menu_keyboard(is_admin(message.from_user.id)))
+        return
+    if not LAST4_RE.fullmatch(text):
+        await message.answer("Нужно ровно 4 цифры, без пробелов и букв. Например 0621.")
+        return
+    data = await state.get_data()
+    if "selected_tariff" not in data:
+        await state.clear()
+        await message.answer("Выбери тариф заново.", reply_markup=buy_keyboard())
+        return
+    await state.update_data(card_last4=text)
+    proof_file_id = data.get("proof_file_id")
+    if proof_file_id:
+        await finish_payment(message, state, proof_file_id)
+    else:
+        await message.answer(
+            "4 цифры приняты ✅ Теперь пришли скриншот оплаты (фото или документом)."
+        )
 
 
 def find_client_file() -> str | None:
@@ -662,10 +707,17 @@ async def download_client(message: Message) -> None:
     if not user:
         await message.answer(GUEST_TEXT, reply_markup=guest_keyboard())
         return
-    is_beta = False
-    sub = user.get("subscription")
-    if isinstance(sub, dict) and str(sub.get("kind", "")).startswith("beta"):
-        is_beta = True
+    if not user.get("logged_in"):
+        await message.answer(MEMBER_TEXT, reply_markup=login_keyboard())
+        return
+    if not has_client_access(user):
+        await message.answer(
+            "⛔ Скачать клиент могут только пользователи с активной подпиской.\n"
+            "Купи подписку через «🛒 Купить подписку».",
+            reply_markup=menu_keyboard(is_admin(message.from_user.id)),
+        )
+        return
+    is_beta = is_beta_subscription(user)
     loader = await get_db().get_loader(beta=is_beta)
     if loader and loader.get("file_id"):
         await message.answer_document(loader["file_id"], caption=download_caption())
@@ -702,7 +754,7 @@ async def upload_loader(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer(
         f"✅ {'Beta ' if is_beta else ''}лоудер обновлён: {doc.file_name}.\n"
-        + ("Отправляю только бетам..." if is_beta else "Отправляю всем пользователям...")
+        + ("Отправляю только бетам..." if is_beta else "Отправляю подписчикам...")
     )
     await broadcast_loader(message.bot, beta_only=is_beta)
     await message.answer("📢 Рассылка завершена.")
@@ -719,12 +771,13 @@ async def broadcast_loader(bot: Bot, beta_only: bool = False) -> None:
             uid = int(uid_str)
         except Exception:
             continue
-        if not isinstance(u, dict) or u.get("blocked"):
+        if not isinstance(u, dict) or u.get("blocked") or not u.get("logged_in"):
             continue
         if beta_only:
-            sub = u.get("subscription") or {}
-            if not isinstance(sub, dict) or not str(sub.get("kind", "")).startswith("beta"):
+            if not is_beta_subscription(u):
                 continue
+        elif not has_client_access(u):
+            continue
         try:
             await bot.send_document(uid, loader["file_id"], caption=download_caption())
             sent += 1
@@ -772,59 +825,6 @@ async def logout(message: Message, state: FSMContext) -> None:
     await message.answer(MEMBER_TEXT, reply_markup=login_keyboard())
 
 
-# ------------------------- ключи -------------------------
-
-@router.message(F.text == "🎟 Активировать ключ")
-async def start_activate(message: Message, state: FSMContext) -> None:
-    if await is_blocked(message, state):
-        return
-    if not await get_db().get_user(message.from_user.id):
-        await message.answer(GUEST_TEXT, reply_markup=guest_keyboard())
-        return
-    await state.set_state(ActivateKey.key)
-    await message.answer("Пришли ключ вида XXXX-XXXX-XXXX-XXXX:")
-
-
-@router.message(ActivateKey.key, F.text)
-async def got_key(message: Message, state: FSMContext) -> None:
-    key = message.text.strip().upper()
-    if not KEY_RE.match(key):
-        await message.answer("Неверный формат ключа. Нужно: XXXX-XXXX-XXXX-XXXX")
-        return
-    record = await get_db().get_key(key)
-    if not isinstance(record, dict):
-        await message.answer("Такого ключа не существует ❌")
-        return
-    if record.get("used_by") is not None:
-        await message.answer("Этот ключ уже был использован ❌")
-        return
-
-    if record.get("days") is not None:
-        user_rec = await get_db().get_user(message.from_user.id)
-        cur = ((user_rec or {}).get("subscription") or {}).get("until")
-        until = compute_until(int(record["days"]), cur)
-    else:
-        try:
-            until = date.fromisoformat(record.get("until"))
-        except Exception:
-            until = FOREVER_DATE
-
-    subscription = {
-        "kind": record.get("kind"),
-        "label": record.get("label"),
-        "until": until.isoformat(),
-    }
-    await get_db().patch_user(message.from_user.id, {"subscription": subscription})
-    await get_db().consume_key(key, message.from_user.id)
-    await state.clear()
-
-    user = await get_db().get_user(message.from_user.id)
-    await message.answer(
-        "✅ Ключ активирован!\n" + subscription_text(user),
-        reply_markup=menu_keyboard(is_admin(message.from_user.id)),
-    )
-
-
 # ------------------------- админ-панель -------------------------
 
 @router.message(F.text == "🛠 Админ-панель")
@@ -844,63 +844,6 @@ async def admin_back(message: Message, state: FSMContext) -> None:
         await message.answer("Не понял команду. Нажми /start.", reply_markup=menu_keyboard())
         return
     await message.answer(MENU_TEXT, reply_markup=menu_keyboard(admin=True))
-
-
-@router.message(F.text == "🔑 Создать ключ")
-async def create_key_start(message: Message, state: FSMContext) -> None:
-    if not is_admin(message.from_user.id):
-        return
-    await state.set_state(CreateKey.duration)
-    await message.answer("Выбери срок действия ключа:", reply_markup=durations_keyboard())
-
-
-@router.callback_query(F.data.startswith("dur:"))
-async def create_key_duration(call: CallbackQuery, state: FSMContext) -> None:
-    if not is_admin(call.from_user.id):
-        await call.answer("Нет доступа", show_alert=True)
-        return
-    index = int(call.data.split(":")[1])
-    duration = DURATIONS[index]
-
-    existing = set((await get_db().list_keys()).keys())
-    key = generate_key(existing)
-
-    if duration["days"] is None:
-        until = FOREVER_DATE
-    else:
-        until = compute_until(int(duration["days"]))
-
-    await get_db().save_key(
-        key,
-        {
-            "key": key,
-            "kind": duration["kind"],
-            "label": duration["label"],
-            "days": duration["days"],
-            "until": until.isoformat(),
-            "created_at": datetime.now().isoformat(),
-            "used_by": None,
-        },
-    )
-    await state.clear()
-
-    if duration["days"] is None:
-        term = f"навсегда (до {FOREVER_DATE.strftime('%d.%m.%Y')})"
-    else:
-        term = f"{duration['label']} — отсчёт с момента активации"
-    text = (
-        "🔑 Ключ создан\n\n"
-        f"Срок: {duration['label']}\n"
-        f"{term}\n"
-        "Клиент на 26.2 фабрик\n"
-        "Ключ начинает работать, когда его активируют."
-    )
-    await call.answer("Готово")
-    try:
-        await call.message.edit_text(text, reply_markup=None)
-    except Exception:
-        pass
-    await call.message.answer(f"<code>{key}</code>")
 
 
 @router.message(F.text.in_({"🚫 Заблокировать", "🚫 Заблокировать пользователя"}))
@@ -1082,7 +1025,7 @@ async def cb_grant_user(call: CallbackQuery) -> None:
                 text=d["label"], callback_data=f"givdur:{uid}:{i}"
             )
         ]
-        for i, d in enumerate(GRANT_DURATIONS)
+        for i, d in enumerate(DURATIONS)
     ]
     await call.message.edit_text("Какой срок выдаём?", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     await call.answer()
@@ -1095,28 +1038,215 @@ async def cb_grant_duration(call: CallbackQuery) -> None:
         return
     _, raw_uid, raw_index = call.data.split(":")
     uid = int(raw_uid)
-    duration = GRANT_DURATIONS[int(raw_index)]
+    duration = DURATIONS[int(raw_index)]
     target = await get_db().get_user(uid)
     if not target:
         await call.answer("Пользователь не найден", show_alert=True)
         return
-    current = ((target.get("subscription") or {}) if isinstance(target.get("subscription"), dict) else {}).get("until")
-    until = compute_until(duration["days"], current)
-    await get_db().patch_user(
-        uid,
-        {"subscription": {"kind": duration["kind"], "label": duration["label"], "until": until.isoformat()}},
-    )
+    if duration["kind"] == "beta" and not has_active_paid_subscription(target):
+        await call.answer("Сначала должна быть активная платная подписка", show_alert=True)
+        return
+    subscription = grant_subscription(target, duration)
+    await get_db().patch_user(uid, {"subscription": subscription})
     nick = target.get("nickname") or uid
+    until = date.fromisoformat(subscription["until"])
+    term = "навсегда" if subscription["kind"] in ("forever", "beta") else f"до {until.strftime('%d.%m.%Y')}"
     try:
         await call.message.edit_text(
             f"✅ Выдано: {nick}\n"
-            f"Срок: {duration['label']}\n"
-            f"До: {until.strftime('%d.%m.%Y')}\n"
-            "Клиент на 26.2 фабрик"
+            f"Тариф: {duration['label']}\n"
+            f"Подписка: {term}"
         )
     except Exception:
         pass
     await call.answer("Готово")
+
+
+def payment_decision_keyboard(payment_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ Подтвердить и выдать", callback_data=f"payok:{payment_id}"),
+                InlineKeyboardButton(text="❌ Отклонить", callback_data=f"payno:{payment_id}"),
+            ]
+        ]
+    )
+
+
+async def show_user_payments(message: Message, nickname: str, state: FSMContext | None = None) -> None:
+    users = await get_db().list_users()
+    matches = [
+        (raw_id, u)
+        for raw_id, u in users.items()
+        if isinstance(u, dict) and nickname.lower() in (u.get("nickname") or "").lower()
+    ]
+    if not matches:
+        if state is not None:
+            await state.set_state(AdminCheckPayment.nickname)
+        await message.answer("Пользователь с таким никнеймом не найден. Введи никнейм ещё раз:")
+        return
+    payments = await get_db().list_payments()
+    for raw_id, u in matches[:5]:
+        nick = u.get("nickname") or raw_id
+        user_payments = [
+            (pid, p)
+            for pid, p in payments.items()
+            if isinstance(p, dict)
+            and (str(p.get("user_id")) == str(raw_id) or (p.get("nickname") or "").lower() == nick.lower())
+        ]
+        user_payments.sort(key=lambda kv: kv[1].get("created_at") or "", reverse=True)
+        if not user_payments:
+            await message.answer(f"👤 {nick}: заявок на оплату нет.")
+            continue
+        for pid, p in user_payments[:10]:
+            status = {
+                "pending": "⏳ Ожидает проверки",
+                "approved": "✅ Одобрена",
+                "rejected": "❌ Отклонена",
+            }.get(p.get("status"), p.get("status"))
+            text = (
+                f"👤 Пользователь: {nick}\n"
+                f"Тариф: {p.get('tariff')} — {p.get('price')} ₽\n"
+                f"Последние 4 цифры карты: <code>{p.get('card_last4')}</code>\n"
+                f"Статус: {status}\n"
+                f"Дата: {p.get('created_at', '')[:10]}"
+            )
+            proof = p.get("proof_file_id")
+            if proof:
+                markup = payment_decision_keyboard(pid) if p.get("status") == "pending" else None
+                try:
+                    await message.answer_photo(proof, caption=text, reply_markup=markup)
+                except Exception:
+                    await message.answer_document(proof, caption=text, reply_markup=markup)
+            elif p.get("status") == "pending":
+                await message.answer(text, reply_markup=payment_decision_keyboard(pid))
+            else:
+                await message.answer(text)
+    if state is not None:
+        await state.clear()
+
+
+@router.message(F.text == "💳 Проверить оплату")
+async def admin_check_payment_start(message: Message, state: FSMContext) -> None:
+    if not is_admin(message.from_user.id):
+        return
+    await state.set_state(AdminCheckPayment.nickname)
+    await message.answer("Введи никнейм пользователя, чтобы проверить его оплату:")
+
+
+@router.message(AdminCheckPayment.nickname, F.text)
+async def admin_check_payment_nickname(message: Message, state: FSMContext) -> None:
+    if not is_admin(message.from_user.id):
+        await state.clear()
+        return
+    if (message.text or "").strip().lower() == "отмена":
+        await state.clear()
+        await message.answer("Отменено.", reply_markup=admin_keyboard())
+        return
+    await show_user_payments(message, (message.text or "").strip(), state)
+
+
+@router.callback_query(F.data.startswith("payok:"))
+async def cb_payment_approve(call: CallbackQuery) -> None:
+    if not is_admin(call.from_user.id):
+        await call.answer("Нет доступа", show_alert=True)
+        return
+    payment_id = call.data.split(":", 1)[1]
+    payment = await get_db().get_payment(payment_id)
+    if not isinstance(payment, dict):
+        await call.answer("Заявка не найдена", show_alert=True)
+        return
+    if payment.get("status") != "pending":
+        await call.answer("Заявка уже обработана", show_alert=True)
+        return
+    user_id = int(payment["user_id"])
+    target = await get_db().get_user(user_id)
+    if not target:
+        await call.answer("Пользователь не найден", show_alert=True)
+        return
+    try:
+        index = int(payment.get("tariff_index", 0))
+        duration = DURATIONS[index]
+    except Exception:
+        await call.answer("Ошибка тарифа", show_alert=True)
+        return
+    subscription = grant_subscription(target, duration)
+    await get_db().patch_user(user_id, {"subscription": subscription})
+    await get_db().patch_payment(
+        payment_id,
+        {"status": "approved", "reviewed_by": call.from_user.id, "reviewed_at": datetime.now(timezone.utc).isoformat()},
+    )
+    try:
+        await bot_send_approved(call, payment, duration, subscription)
+    except Exception as exc:
+        print(f"notify approved: {exc}")
+    await call.answer("Подписка выдана ✅")
+    try:
+        await call.message.edit_caption(
+            (call.message.caption or "") + "\n\n✅ Подтверждено, подписка выдана.",
+            reply_markup=None,
+        )
+    except Exception:
+        try:
+            await call.message.edit_text(
+                "✅ Заявка подтверждена, подписка выдана.", reply_markup=None
+            )
+        except Exception:
+            pass
+
+
+async def bot_send_approved(call: CallbackQuery, payment: dict, duration: dict, subscription: dict) -> None:
+    until = date.fromisoformat(subscription["until"])
+    term = (
+        "навсегда"
+        if subscription["kind"] in ("forever", "beta")
+        else f"до {until.strftime('%d.%m.%Y')}"
+    )
+    await call.message.bot.send_message(
+        int(payment["user_id"]),
+        f"✅ Оплата подтверждена!\n"
+        f"Тариф: {duration['label']} — {duration['price']} ₽\n"
+        f"Подписка: {term}\n\n"
+        "Теперь доступна кнопка «📥 Скачать клиент».",
+        reply_markup=menu_keyboard(is_admin(int(payment["user_id"]))),
+    )
+
+
+@router.callback_query(F.data.startswith("payno:"))
+async def cb_payment_reject(call: CallbackQuery) -> None:
+    if not is_admin(call.from_user.id):
+        await call.answer("Нет доступа", show_alert=True)
+        return
+    payment_id = call.data.split(":", 1)[1]
+    payment = await get_db().get_payment(payment_id)
+    if not isinstance(payment, dict):
+        await call.answer("Заявка не найдена", show_alert=True)
+        return
+    if payment.get("status") != "pending":
+        await call.answer("Заявка уже обработана", show_alert=True)
+        return
+    await get_db().patch_payment(
+        payment_id,
+        {"status": "rejected", "reviewed_by": call.from_user.id, "reviewed_at": datetime.now(timezone.utc).isoformat()},
+    )
+    try:
+        await call.message.bot.send_message(
+            int(payment["user_id"]),
+            "❌ Оплата не подтверждена.\n"
+            "Проверь реквизиты и последние 4 цифры карты, затем отправь заявку заново.",
+        )
+    except Exception as exc:
+        print(f"notify rejected: {exc}")
+    await call.answer("Отклонено ❌")
+    try:
+        await call.message.edit_caption(
+            (call.message.caption or "") + "\n\n❌ Отклонено.", reply_markup=None
+        )
+    except Exception:
+        try:
+            await call.message.edit_text("❌ Заявка отклонена.", reply_markup=None)
+        except Exception:
+            pass
 
 
 @router.message(F.text == "🔄 Сбросить HWID")

@@ -24,6 +24,32 @@ class Database:
         name = "loader_beta" if beta else "loader"
         return f"{self._root}/{name}.json?auth={self._secret}"
 
+    def _payments_url(self, path: str = "") -> str:
+        return f"{self._root}/payments{path}.json?auth={self._secret}"
+
+    async def list_payments(self) -> dict:
+        async with httpx.AsyncClient(timeout=20) as client:
+            resp = await client.get(self._payments_url())
+            resp.raise_for_status()
+        data = resp.json()
+        return data if isinstance(data, dict) else {}
+
+    async def get_payment(self, payment_id: str) -> dict | None:
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.get(self._payments_url(f"/{payment_id}"))
+            resp.raise_for_status()
+        return resp.json()
+
+    async def save_payment(self, payment_id: str, payload: dict) -> None:
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.put(self._payments_url(f"/{payment_id}"), json=payload)
+            resp.raise_for_status()
+
+    async def patch_payment(self, payment_id: str, patch: dict) -> None:
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.patch(self._payments_url(f"/{payment_id}"), json=patch)
+            resp.raise_for_status()
+
     async def get_loader(self, beta: bool = False) -> dict | None:
         async with httpx.AsyncClient(timeout=15) as client:
             resp = await client.get(self._loader_url(beta))
