@@ -137,7 +137,7 @@ class Login(StatesGroup):
 
 
 class PaymentProof(StatesGroup):
-    card_last4 = State()
+    screenshot = State()
 
 
 class AdminCheckPayment(StatesGroup):
@@ -554,6 +554,16 @@ async def buy_callback(call: CallbackQuery, state: FSMContext) -> None:
             await call.message.answer("Выбери тариф:", reply_markup=buy_keyboard())
         await call.answer()
         return
+    if raw == "proof":
+        await state.set_state(PaymentProof.screenshot)
+        await call.message.answer(
+            "Пришли одним сообщением скриншот оплаты и в подписи к нему напиши "
+            "последние 4 цифры карты, с которой платил (ровно 4 цифры, например "
+            f"<code>{config.CARD_LAST4}</code>).\n\n"
+            "Чтобы отменить, напиши «отмена»."
+        )
+        await call.answer()
+        return
     try:
         index = int(raw)
         duration = DURATIONS[index]
@@ -566,20 +576,20 @@ async def buy_callback(call: CallbackQuery, state: FSMContext) -> None:
         )
         return
     await state.update_data(selected_tariff=index)
-    await state.set_state(PaymentProof.card_last4)
     pay_url = f"https://yoomoney.ru/to/{config.YOOMONEY_CARD}?sum={duration['price']}"
     pay_kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text=f"💳 Перевести {duration['price']} ₽", url=pay_url)],
+            [InlineKeyboardButton(text="📸 Отправить скриншот и сообщение", callback_data="buy:proof")],
             [InlineKeyboardButton(text="↩️ Другой тариф", callback_data="buy:back")],
         ]
     )
     await call.message.answer(
         f"Тариф: {duration['label']} — {duration['price']} ₽\n\n"
-        "Нажми кнопку ниже — ЮMoney откроет форму перевода с уже указанной суммой.\n"
+        "Нажми «💳 Перевести» — ЮMoney откроет форму с уже указанной суммой.\n"
         f"Или переведи вручную на карту: <code>{config.YOOMONEY_CARD}</code>\n\n"
-        "1. Пришли скриншот оплаты (фото/документ).\n"
-        "2. Отдельным сообщением напиши последние 4 цифры карты, с которой платил "
+        "После оплаты нажми «📸 Отправить скриншот и сообщение» и пришли "
+        "скриншот с подписью из последних 4 цифр карты, с которой платил "
         f"(например <code>{config.CARD_LAST4}</code>).\n\n"
         "После проверки админом подписка будет выдана автоматически.",
         reply_markup=pay_kb,
@@ -587,10 +597,12 @@ async def buy_callback(call: CallbackQuery, state: FSMContext) -> None:
     await call.answer()
 
 
-async def finish_payment(message: Message, state: FSMContext, proof_file_id: str) -> None:
+async def finish_payment(message: Message, state: FSMContext, proof_file_id: str, card_last4: str) -> None:
     data = await state.get_data()
-    if "selected_tariff" not in data or "card_last4" not in data:
-        return False
+    if "selected_tariff" not in data:
+        await state.clear()
+        await message.answer("Выбери тариф заново.", reply_markup=buy_keyboard())
+        return
     index = int(data["selected_tariff"])
     duration = DURATIONS[index]
     user_rec = await get_db().get_user(message.from_user.id)
@@ -600,7 +612,7 @@ async def finish_payment(message: Message, state: FSMContext, proof_file_id: str
             "Бета доступна только при наличии активной платной подписки.",
             reply_markup=menu_keyboard(is_admin(message.from_user.id)),
         )
-        return True
+        return
     payment_id = f"{message.from_user.id}_{int(datetime.now(timezone.utc).timestamp())}_{uuid.uuid4().hex[:6]}"
     await get_db().save_payment(
         payment_id,
@@ -612,7 +624,7 @@ async def finish_payment(message: Message, state: FSMContext, proof_file_id: str
             "kind": duration["kind"],
             "days": duration["days"],
             "price": duration["price"],
-            "card_last4": data["card_last4"],
+            "card_last4": card_last4,
             "proof_file_id": proof_file_id,
             "status": "pending",
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -622,33 +634,25 @@ async def finish_payment(message: Message, state: FSMContext, proof_file_id: str
     await message.answer(
         "Заявка на проверку отправлена ✅\n"
         f"Тариф: {duration['label']} — {duration['price']} ₽\n"
-        f"Последние 4 цифры: {data['card_last4']}\n\n"
+        f"Последние 4 цифры: {card_last4}\n\n"
         "Админ проверит оплату и выдаст подписку.",
         reply_markup=menu_keyboard(is_admin(message.from_user.id)),
     )
-    return True
 
 
-@router.message(PaymentProof.card_last4, F.photo)
+@router.message(PaymentProof.screenshot, F.photo)
 async def payment_photo(message: Message, state: FSMContext) -> None:
-    data = await state.get_data()
-    file_id = message.photo[-1].file_id
     caption = (message.caption or "").strip()
-    if LAST4_RE.fullmatch(caption):
-        await state.update_data(proof_file_id=file_id, card_last4=caption)
-        await finish_payment(message, state, file_id)
+    if not LAST4_RE.fullmatch(caption):
+        await message.answer(
+            "Пришли скриншот и в подписи к нему напиши последние 4 цифры карты "
+            f"ровно 4 цифрами, например <code>{config.CARD_LAST4}</code>."
+        )
         return
-    if "card_last4" in data:
-        await finish_payment(message, state, file_id)
-        return
-    await state.update_data(proof_file_id=file_id)
-    await message.answer(
-        "Скриншот получил ✅ Теперь напиши отдельным сообщением последние 4 цифры карты, "
-        "с которой был перевод (ровно 4 цифры)."
-    )
+    await finish_payment(message, state, message.photo[-1].file_id, caption)
 
 
-@router.message(PaymentProof.card_last4, F.document)
+@router.message(PaymentProof.screenshot, F.document)
 async def payment_document(message: Message, state: FSMContext) -> None:
     doc = message.document
     if not (doc.mime_type or "").startswith("image/") and not (
@@ -656,45 +660,26 @@ async def payment_document(message: Message, state: FSMContext) -> None:
     ):
         await message.answer("Пришли скриншот оплаты — изображение (PNG/JPG).")
         return
-    data = await state.get_data()
     caption = (message.caption or "").strip()
-    if LAST4_RE.fullmatch(caption):
-        await state.update_data(proof_file_id=doc.file_id, card_last4=caption)
-        await finish_payment(message, state, doc.file_id)
+    if not LAST4_RE.fullmatch(caption):
+        await message.answer(
+            "Пришли скриншот и в подписи к нему напиши последние 4 цифры карты "
+            f"ровно 4 цифрами, например <code>{config.CARD_LAST4}</code>."
+        )
         return
-    if "card_last4" in data:
-        await finish_payment(message, state, doc.file_id)
-        return
-    await state.update_data(proof_file_id=doc.file_id)
-    await message.answer(
-        "Скриншот получил ✅ Теперь напиши отдельным сообщением последние 4 цифры карты, "
-        "с которой был перевод (ровно 4 цифры)."
-    )
+    await finish_payment(message, state, doc.file_id, caption)
 
 
-@router.message(PaymentProof.card_last4, F.text)
-async def payment_last4(message: Message, state: FSMContext) -> None:
-    text = (message.text or "").strip()
-    if text.lower() == "отмена":
+@router.message(PaymentProof.screenshot, F.text)
+async def payment_cancel(message: Message, state: FSMContext) -> None:
+    if (message.text or "").strip().lower() == "отмена":
         await state.clear()
         await message.answer("Отменено.", reply_markup=menu_keyboard(is_admin(message.from_user.id)))
         return
-    if not LAST4_RE.fullmatch(text):
-        await message.answer("Нужно ровно 4 цифры, без пробелов и букв. Например 0621.")
-        return
-    data = await state.get_data()
-    if "selected_tariff" not in data:
-        await state.clear()
-        await message.answer("Выбери тариф заново.", reply_markup=buy_keyboard())
-        return
-    await state.update_data(card_last4=text)
-    proof_file_id = data.get("proof_file_id")
-    if proof_file_id:
-        await finish_payment(message, state, proof_file_id)
-    else:
-        await message.answer(
-            "4 цифры приняты ✅ Теперь пришли скриншот оплаты (фото или документом)."
-        )
+    await message.answer(
+        "Нужно одним сообщением: скриншот оплаты + подпись с последними 4 цифрами карты "
+        f"(например <code>{config.CARD_LAST4}</code>). Или напиши «отмена»."
+    )
 
 
 def find_client_file() -> str | None:
