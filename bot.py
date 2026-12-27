@@ -68,12 +68,16 @@ DURATIONS: list[dict] = [
 LAST4_RE = re.compile(r"^\d{4}$")
 
 
+BETA_KINDS = {"beta", "beta_mid", "beta_high"}
+PAID_KINDS = {"paid", "forever"}
+
+
 def has_active_paid_subscription(user: dict | None) -> bool:
     sub = (user or {}).get("subscription")
     if not isinstance(sub, dict):
         return False
     kind = sub.get("kind")
-    if kind not in ("paid", "forever"):
+    if kind not in PAID_KINDS:
         return False
     if kind == "forever":
         return True
@@ -87,7 +91,7 @@ def is_beta_subscription(user: dict | None) -> bool:
     sub = (user or {}).get("subscription")
     if not isinstance(sub, dict):
         return False
-    return sub.get("kind") == "beta"
+    return sub.get("kind") in BETA_KINDS
 
 
 def has_client_access(user: dict | None) -> bool:
@@ -215,7 +219,7 @@ def subscription_text(user: dict) -> str:
         until = date.fromisoformat(sub.get("until"))
     except Exception:
         pass
-    if kind == "beta":
+    if kind in BETA_KINDS:
         return "подписка: бета (доп. к подписке, навсегда)"
     if kind == "forever":
         return "подписка: навсегда"
@@ -331,6 +335,38 @@ async def backfill_uids() -> None:
         counter += 1
         await db.patch_user(raw_id, {"uid": counter})
     print(f"backfill: назначен UID для {len(missing)} аккаунтов")
+
+
+async def backfill_subscriptions() -> None:
+    """Привести старые типы подписок (beta_mid/beta_high, forever) к новой схеме."""
+    db = get_db()
+    users = await db.list_users()
+    fixed = 0
+    for raw_id, u in users.items():
+        if not isinstance(u, dict):
+            continue
+        sub = u.get("subscription")
+        if not isinstance(sub, dict):
+            continue
+        kind = sub.get("kind")
+        until_raw = sub.get("until")
+        try:
+            until = date.fromisoformat(until_raw)
+        except Exception:
+            until = None
+        new_sub = None
+        if kind in ("beta_mid", "beta_high"):
+            new_sub = {"kind": "beta", "label": "бета", "until": FOREVER_DATE.isoformat()}
+        elif kind == "forever" and (until is None or until < date.today()):
+            new_sub = {"kind": "forever", "label": "навсегда", "until": FOREVER_DATE.isoformat()}
+        if new_sub is not None:
+            try:
+                await db.patch_user(int(raw_id), {"subscription": new_sub})
+                fixed += 1
+            except Exception as exc:
+                print(f"backfill subscription {raw_id}: {exc}")
+    if fixed:
+        print(f"backfill: восстановлено/нормализовано подписок: {fixed}")
 
 
 @router.message(CommandStart())
@@ -597,6 +633,25 @@ async def buy_callback(call: CallbackQuery, state: FSMContext) -> None:
     await call.answer()
 
 
+async def notify_admins_about_payment(bot: Bot, payment_id: str, payment: dict, proof_file_id: str) -> None:
+    text = (
+        "💳 Новая заявка на оплату\n"
+        f"👤 Никнейм: <code>{payment['nickname']}</code>\n"
+        f"Тариф: {payment['tariff']} — {payment['price']} ₽\n"
+        f"Последние 4 цифры карты: <code>{payment['card_last4']}</code>"
+    )
+    for admin_id in config.ADMIN_IDS:
+        try:
+            await bot.send_photo(
+                admin_id,
+                proof_file_id,
+                caption=text,
+                reply_markup=payment_decision_keyboard(payment_id),
+            )
+        except Exception as exc:
+            print(f"notify admin {admin_id}: {exc}")
+
+
 async def finish_payment(message: Message, state: FSMContext, proof_file_id: str, card_last4: str) -> None:
     data = await state.get_data()
     if "selected_tariff" not in data:
@@ -614,22 +669,21 @@ async def finish_payment(message: Message, state: FSMContext, proof_file_id: str
         )
         return
     payment_id = f"{message.from_user.id}_{int(datetime.now(timezone.utc).timestamp())}_{uuid.uuid4().hex[:6]}"
-    await get_db().save_payment(
-        payment_id,
-        {
-            "user_id": message.from_user.id,
-            "nickname": (user_rec or {}).get("nickname") or "—",
-            "tariff_index": index,
-            "tariff": duration["label"],
-            "kind": duration["kind"],
-            "days": duration["days"],
-            "price": duration["price"],
-            "card_last4": card_last4,
-            "proof_file_id": proof_file_id,
-            "status": "pending",
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        },
-    )
+    payment = {
+        "user_id": message.from_user.id,
+        "nickname": (user_rec or {}).get("nickname") or "—",
+        "tariff_index": index,
+        "tariff": duration["label"],
+        "kind": duration["kind"],
+        "days": duration["days"],
+        "price": duration["price"],
+        "card_last4": card_last4,
+        "proof_file_id": proof_file_id,
+        "status": "pending",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    await get_db().save_payment(payment_id, payment)
+    await notify_admins_about_payment(message.bot, payment_id, payment, proof_file_id)
     await state.clear()
     await message.answer(
         "Заявка на проверку отправлена ✅\n"
@@ -1324,6 +1378,10 @@ async def main() -> None:
         await backfill_user_ids()
     except Exception as exc:
         print(f"backfill user_id error: {exc}")
+    try:
+        await backfill_subscriptions()
+    except Exception as exc:
+        print(f"backfill subscriptions error: {exc}")
     print("Bot started, polling...")
     try:
         await dp.start_polling(bot)
