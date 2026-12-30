@@ -39,10 +39,11 @@ jobs:
           FIREBASE_AUTH_SECRET: ${{ secrets.FIREBASE_AUTH_SECRET }}
           ADMIN_IDS: "8711035827"
         run: |
+          set +e
           # Внутренний рестарт при падении python без создания новых workflow-run.
           for i in $(seq 1 60); do
             echo "=== bot start (attempt $i) ==="
-            python bot.py && break
+            python bot.py
             code=$?
             echo "=== bot exited with code $code, restart in 10s ==="
             sleep 10
