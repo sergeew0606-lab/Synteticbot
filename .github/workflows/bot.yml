@@ -4,15 +4,16 @@ on:
   push:
     branches: [master]
   schedule:
+    # каждые 5 часов (минута 7), плановая замена раннера до лимита GitHub (~6 ч)
     - cron: "7 */5 * * *"
   workflow_dispatch:
 
 permissions:
-  actions: write
   contents: read
 
+# Только один живой запуск: новый (push/cron/dispatch) отменяет старый.
 concurrency:
-  group: synteticbot-v3
+  group: synteticbot-v4
   cancel-in-progress: true
 
 jobs:
@@ -31,20 +32,18 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Run bot
-        timeout-minutes: 330
-        run: python bot.py
+        timeout-minutes: 345
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           FIREBASE_DB_URL: ${{ secrets.FIREBASE_DB_URL }}
           FIREBASE_AUTH_SECRET: ${{ secrets.FIREBASE_AUTH_SECRET }}
           ADMIN_IDS: "8711035827"
-
-      - name: Restart bot
-        if: always()
         run: |
-          sleep 30
-          curl -sS -X POST \
-            -H "Authorization: Bearer ${{ github.token }}" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/bot.yml/dispatches" \
-            -d '{"ref":"master"}' || true
+          # Внутренний рестарт при падении python без создания новых workflow-run.
+          for i in $(seq 1 60); do
+            echo "=== bot start (attempt $i) ==="
+            python bot.py && break
+            code=$?
+            echo "=== bot exited with code $code, restart in 10s ==="
+            sleep 10
+          done
